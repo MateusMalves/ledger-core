@@ -14,10 +14,12 @@ from sqlalchemy import (
     Integer,
     String,
     UniqueConstraint,
+    event,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base, UTCDateTime
+from app.db_guards import install_guards
 
 
 def _uuid() -> str:
@@ -144,3 +146,13 @@ class JournalLine(Base):
     position: Mapped[int] = mapped_column(Integer, nullable=False)
 
     entry: Mapped[JournalEntry] = relationship(back_populates="lines")
+
+
+# Install DB-level immutability/overlap guards on the create_all path too
+# (migrated databases get them from migration 0002). JournalLine is the
+# last table created, so every referenced table exists by then.
+event.listen(
+    JournalLine.__table__,
+    "after_create",
+    lambda target, connection, **kw: install_guards(connection),
+)

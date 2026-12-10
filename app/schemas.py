@@ -123,9 +123,15 @@ class BalanceOut(BaseModel):
     balance_cents: int
 
 
+class CurrencyTrialBalanceOut(BaseModel):
+    currency: str
+    total_debit_cents: int
+    total_credit_cents: int
+    balanced: bool
+
+
 class TrialBalanceOut(BaseModel):
     as_of: date | None
     accounts: list[BalanceOut]
-    total_debit_cents: int
-    total_credit_cents: int
+    currencies: list[CurrencyTrialBalanceOut]
     balanced: bool

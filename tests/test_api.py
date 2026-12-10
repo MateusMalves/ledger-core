@@ -244,8 +244,15 @@ def test_trial_balance_totals_balance(client, auth_headers, accounts):
     assert resp.status_code == 200
     body = resp.json()
     assert body["balanced"] is True
-    assert body["total_debit_cents"] == 10_000
-    assert body["total_credit_cents"] == 10_000
+    assert body["currencies"] == [
+        {
+            "currency": "BRL",
+            "total_debit_cents": 10_000,
+            "total_credit_cents": 10_000,
+            "balanced": True,
+        }
+    ]
+    assert "total_debit_cents" not in body
     assert len(body["accounts"]) == 4
 
 

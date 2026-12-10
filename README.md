@@ -23,8 +23,10 @@ valor monetário: a invariante débito = crédito é verificada em inteiros.
 - **Idempotência de criação**: header `Idempotency-Key` com fingerprint
   SHA-256 do payload canônico persistido. Replay com o mesmo payload
   devolve o mesmo lançamento (HTTP 200, sem duplicar); mesma chave com
-  payload diferente → 409. A unique no banco cobre a corrida entre dois
-  workers.
+  payload diferente → 409. Na corrida entre workers, quem perde o insert
+  na unique relê a chave após o rollback e devolve o lançamento vencedor
+  como replay (payload igual) ou 409 (payload diferente) — testado com
+  threads/sessões independentes.
 - **State machine de lançamento**: `draft → posted → reversed`. Rascunho
   não entra em saldo nenhum; postar duas vezes → 409; reverter rascunho
   → 409; reverter duas vezes → 409.
@@ -32,7 +34,14 @@ valor monetário: a invariante débito = crédito é verificada em inteiros.
   débitos/créditos trocados e `reversal_of_id` apontando para o original,
   que passa a `reversed`. Nada é apagado nem editado — o histórico fica.
   Reverter uma reversão é permitido (recompõe o efeito original).
-- **Períodos contábeis**: criação rejeita sobreposição de datas (409);
+- **Moeda única por lançamento**: todas as contas de um lançamento têm a
+  mesma moeda; misturar BRL e USD → 422. Sem pernas de FX neste escopo —
+  débito em BRL contra crédito em USD fecha aritmeticamente, mas não é
+  um lançamento contábil válido.
+- **Períodos contábeis**: criação rejeita sobreposição de datas (409),
+  com garantia no banco contra corrida: exclusion constraint sobre
+  `daterange` no PostgreSQL e trigger de sobreposição no SQLite
+  (escritores serializados); violação vira 409 de domínio.
   período fechado bloqueia postagem e reversão datadas dentro dele
   (409). Criar rascunho datado em período fechado é permitido — o guard
   é na postagem, decisão pinada em teste. Reversão datada no período
@@ -41,8 +50,8 @@ valor monetário: a invariante débito = crédito é verificada em inteiros.
   `reversed` (o original revertido continua contando; a reversão zera o
   efeito). Saldo respeita a natureza da conta (asset/expense são
   devedoras; liability/equity/income credoras) e aceita corte `as_of`.
-  Trial balance soma todos os débitos/créditos postados e expõe a
-  invariante (`balanced: true`).
+  Trial balance agrupa os totais **por moeda** (`currencies[]`, cada uma
+  com seu `balanced`) e nunca soma moedas diferentes.
 - **Auth demo por API key compartilhada** (`X-API-Key`, comparada com
   `hmac.compare_digest`, via env `LEDGER_API_KEY`).
 
@@ -105,20 +114,24 @@ curl -s localhost:8000/trial-balance -H "$H"
 - **Auth demo-grade**: uma única chave compartilhada via env. Sem
   multi-tenancy, sem usuários, sem trilha de quem postou/reverteu.
 - **Ledger único por processo**: contas são globais (unique por
-  código+moeda). Trial balance soma todas as moedas juntas — com contas
-  em BRL e USD, os totais misturam moedas; o `balanced` continua válido
-  aritmeticamente, mas não é um trial balance consolidado por moeda.
-- **Sem edição/exclusão de lançamentos**: imutabilidade é por design
-  (não há endpoints de update/delete de entries/lines). Correção é
-  sempre via reversão.
-- **Sobreposição de períodos é checada no serviço**, não com exclusion
-  constraint no banco — dois POSTs simultâneos podem, em teoria, criar
-  períodos sobrepostos. Não há teste de concorrência para isso.
+  código+moeda). Sem FX: lançamento multimoeda é rejeitado, não
+  convertido.
+- **Imutabilidade também no banco**: além de não haver endpoints de
+  update/delete, triggers (migration `0002`, instalados também no
+  caminho `create_all`) bloqueiam UPDATE/DELETE em lançamentos
+  postados/revertidos e suas linhas, nos dois bancos. A única mutação
+  legal de um postado é o flip `posted → reversed` sem tocar em outra
+  coluna; rascunhos continuam mutáveis/apagáveis no banco. Quem tem
+  escrita direta no banco ainda pode criar um rascunho e postá-lo por
+  SQL, pulando a validação do serviço — trigger não substitui controle
+  de acesso ao banco.
 - **Saldos são computados sob demanda** (`SUM` sobre as linhas postadas),
   sem materialização nem snapshot de fechamento. Correto e simples;
   em volumes grandes pediria tabela de saldos ou agregação incremental.
 - **Sem centros de custo, histórico de auditoria, anexos ou exportação**
   (CSV/Excel). Sem arredondamento: centavos inteiros, nada a arredondar.
-- A migration é portável SQLite/PostgreSQL; os testes rodam em SQLite
-  (StaticPool) e a CI exercita `alembic upgrade head` em PostgreSQL 16,
-  mas a suíte completa não roda contra PostgreSQL.
+- As migrations são portáveis SQLite/PostgreSQL. A suíte roda em SQLite;
+  a CI roda `alembic upgrade head` em PostgreSQL 16 e, sobre esse banco
+  migrado, o teste gated de PostgreSQL (corrida de idempotência,
+  triggers de imutabilidade e exclusion constraint de períodos). A
+  suíte completa não roda contra PostgreSQL.

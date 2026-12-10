@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from datetime import UTC, date, datetime
 
 from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.models import (
@@ -86,9 +87,32 @@ def create_period(
     db.add(period)
     try:
         db.commit()
-    except IntegrityError:
+    except (IntegrityError, OperationalError):
+        # The pre-check above is only a fast path. Under concurrency the
+        # database arbitrates: PostgreSQL exclusion constraint on
+        # daterange, SQLite overlap trigger (writers are serialized).
+        # Re-read the winning state and report the real conflict.
         db.rollback()
-        raise LedgerError(409, f"period label {label!r} already exists") from None
+        overlap = db.scalar(
+            select(AccountingPeriod).where(
+                AccountingPeriod.start_date <= end_date,
+                AccountingPeriod.end_date >= start_date,
+            )
+        )
+        if overlap is not None:
+            raise LedgerError(
+                409,
+                f"period overlaps existing period {overlap.label!r} "
+                f"({overlap.start_date}..{overlap.end_date})",
+            ) from None
+        existing_label = db.scalar(
+            select(AccountingPeriod).where(AccountingPeriod.label == label)
+        )
+        if existing_label is not None:
+            raise LedgerError(
+                409, f"period label {label!r} already exists"
+            ) from None
+        raise
     db.refresh(period)
     return period
 
@@ -150,6 +174,7 @@ def _validate_lines(db: Session, lines: list[LineIn]) -> None:
             422,
             f"entry is not balanced: debits={total_debit} credits={total_credit}",
         )
+    currencies = set()
     for line in lines:
         account = db.get(Account, line.account_id)
         if account is None:
@@ -158,6 +183,16 @@ def _validate_lines(db: Session, lines: list[LineIn]) -> None:
             raise LedgerError(
                 422, f"account {account.code!r} is inactive and cannot be posted to"
             )
+        currencies.add(account.currency)
+    if len(currencies) > 1:
+        # No FX legs in this scope: debiting BRL against a USD credit
+        # balances arithmetically but is not a meaningful journal entry.
+        raise LedgerError(
+            422,
+            "entry mixes currencies "
+            f"({', '.join(sorted(currencies))}); all accounts in an entry "
+            "must share one currency (FX entries are not supported)",
+        )
 
 
 def create_entry(
@@ -205,8 +240,31 @@ def create_entry(
     db.add(entry)
     try:
         db.commit()
-    except IntegrityError:
+    except (IntegrityError, OperationalError):
+        # Lost a concurrent insert race on the idempotency key (unique
+        # violation on PostgreSQL, writer lock on SQLite). The winner's
+        # row is the answer: same payload replays it, different payload
+        # conflicts. It may take a moment to become visible after a
+        # SQLite lock, so re-read briefly before giving up.
         db.rollback()
+        if idempotency_key:
+            for attempt in range(20):
+                existing = db.scalar(
+                    select(JournalEntry).where(
+                        JournalEntry.idempotency_key == idempotency_key
+                    )
+                )
+                if existing is not None:
+                    if existing.request_fingerprint != fingerprint:
+                        raise LedgerError(
+                            409,
+                            "idempotency key already used with a "
+                            "different payload",
+                        ) from None
+                    return existing, True
+                db.rollback()
+                if attempt < 19:
+                    time.sleep(0.05)
         raise LedgerError(
             409, "idempotency key already used with a different payload"
         ) from None
@@ -267,12 +325,13 @@ def reverse_entry(
     if _period_is_closed(db, entry_date):
         raise LedgerError(409, f"period containing {entry_date} is closed")
 
+    # Created as a draft and posted below, in the same transaction:
+    # DB guards only allow line inserts while the entry is a draft.
     reversal = JournalEntry(
         memo=memo or f"Reversal of entry {original.id}: {original.memo}",
         entry_date=entry_date,
-        status=EntryStatus.posted,
+        status=EntryStatus.draft,
         reversal_of_id=original.id,
-        posted_at=_now(),
     )
     reversal.lines = [
         JournalLine(
@@ -284,8 +343,11 @@ def reverse_entry(
         )
         for line in original.lines
     ]
-    original.status = EntryStatus.reversed
     db.add(reversal)
+    db.flush()
+    reversal.status = EntryStatus.posted
+    reversal.posted_at = _now()
+    original.status = EntryStatus.reversed
     db.commit()
     db.refresh(reversal)
     return reversal
@@ -334,19 +396,34 @@ def account_balance(
 
 
 def trial_balance(db: Session, *, as_of: date | None = None) -> dict:
-    accounts = db.scalars(select(Account).order_by(Account.code)).all()
+    """Totals grouped by currency; currencies are never summed together."""
+    accounts = db.scalars(
+        select(Account).order_by(Account.currency, Account.code)
+    ).all()
     rows = []
-    total_debit = 0
-    total_credit = 0
+    by_currency: dict[str, dict] = {}
     for account in accounts:
         balance = account_balance(db, account.id, as_of=as_of)
         rows.append(balance)
-        total_debit += balance["total_debit_cents"]
-        total_credit += balance["total_credit_cents"]
+        totals = by_currency.setdefault(
+            account.currency,
+            {
+                "currency": account.currency,
+                "total_debit_cents": 0,
+                "total_credit_cents": 0,
+                "balanced": True,
+            },
+        )
+        totals["total_debit_cents"] += balance["total_debit_cents"]
+        totals["total_credit_cents"] += balance["total_credit_cents"]
+    currencies = [by_currency[code] for code in sorted(by_currency)]
+    for totals in currencies:
+        totals["balanced"] = (
+            totals["total_debit_cents"] == totals["total_credit_cents"]
+        )
     return {
         "as_of": as_of,
         "accounts": rows,
-        "total_debit_cents": total_debit,
-        "total_credit_cents": total_credit,
-        "balanced": total_debit == total_credit,
+        "currencies": currencies,
+        "balanced": all(totals["balanced"] for totals in currencies),
     }
