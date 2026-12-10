@@ -163,13 +163,13 @@ POSTGRES_GUARDS: tuple[str, ...] = (
         IF TG_OP = 'DELETE' THEN
             IF OLD.status != 'draft' THEN
                 RAISE EXCEPTION 'posted journal entries are immutable'
-                    USING ERRCODE = 'raise_exception';
+                    USING ERRCODE = 'check_violation';
             END IF;
             RETURN OLD;
         END IF;
         IF OLD.status = 'reversed' THEN
             RAISE EXCEPTION 'reversed journal entries are immutable'
-                USING ERRCODE = 'raise_exception';
+                USING ERRCODE = 'check_violation';
         END IF;
         IF OLD.status = 'posted' AND NOT (
             NEW.status = 'reversed'
@@ -184,11 +184,11 @@ POSTGRES_GUARDS: tuple[str, ...] = (
             AND NEW.created_at IS NOT DISTINCT FROM OLD.created_at
         ) THEN
             RAISE EXCEPTION 'posted journal entries are immutable'
-                USING ERRCODE = 'raise_exception';
+                USING ERRCODE = 'check_violation';
         END IF;
         IF OLD.status = 'draft' AND NEW.status NOT IN ('draft', 'posted') THEN
             RAISE EXCEPTION 'invalid journal entry status transition'
-                USING ERRCODE = 'raise_exception';
+                USING ERRCODE = 'check_violation';
         END IF;
         RETURN NEW;
     END;
@@ -211,7 +211,7 @@ POSTGRES_GUARDS: tuple[str, ...] = (
             IF parent_status IS NOT NULL AND parent_status != 'draft' THEN
                 RAISE EXCEPTION
                     'lines of posted journal entries are immutable'
-                    USING ERRCODE = 'raise_exception';
+                    USING ERRCODE = 'check_violation';
             END IF;
             RETURN NEW;
         END IF;
@@ -219,7 +219,7 @@ POSTGRES_GUARDS: tuple[str, ...] = (
         WHERE id = OLD.entry_id;
         IF parent_status IS NOT NULL AND parent_status != 'draft' THEN
             RAISE EXCEPTION 'lines of posted journal entries are immutable'
-                USING ERRCODE = 'raise_exception';
+                USING ERRCODE = 'check_violation';
         END IF;
         IF TG_OP = 'UPDATE' AND NEW.entry_id != OLD.entry_id THEN
             SELECT status INTO parent_status FROM journal_entries
@@ -227,7 +227,7 @@ POSTGRES_GUARDS: tuple[str, ...] = (
             IF parent_status IS NOT NULL AND parent_status != 'draft' THEN
                 RAISE EXCEPTION
                     'lines of posted journal entries are immutable'
-                    USING ERRCODE = 'raise_exception';
+                    USING ERRCODE = 'check_violation';
             END IF;
         END IF;
         IF TG_OP = 'DELETE' THEN
